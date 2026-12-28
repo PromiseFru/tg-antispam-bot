@@ -21,11 +21,13 @@ defaults:
   ban_revoke_messages: false
   remove_bots_added_by_members: true
   remove_guest_bots_summoned_by_members: true
+  guest_bot_summoner_action: auto
   escalation:
     enabled: true
     window: 10m
     restrict_after: 2
     ban_after: 3
+    ban_after_restriction: 7d
   raid_mode:
     auto: true
     duration: 30m

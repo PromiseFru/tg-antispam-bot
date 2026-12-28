@@ -15,6 +15,7 @@ from aiogram.exceptions import (
 from aiogram.methods import (
     BanChatMember,
     DeleteMessages,
+    EditMessageText,
     GetChat,
     GetChatAdministrators,
     RestrictChatMember,
@@ -56,6 +57,7 @@ from conftest import (
     make_message,
     make_user,
 )
+from tg_antispam_bot.admin import ANONYMOUS_ADMIN_ID
 from tg_antispam_bot.config import (
     TIER_BAN,
     TIER_DELETE,
@@ -76,6 +78,7 @@ from tg_antispam_bot.detectors.base import (
 from tg_antispam_bot.engine import SERVICE_CONTENT, evaluate, is_scannable
 
 NOW = int(time.time())
+CAPTCHA_BOT_ID = 8810
 TIERS = Tiers(delete=50, delete_and_restrict=70, delete_and_ban=100)
 
 
@@ -772,12 +775,15 @@ class TestSanctionGate:
         )
         return spammer
 
-    def member_change(self, new_member):
+    def member_change(
+        self, new_member, old_member=None, changed_by=ADMIN_ID, is_bot=False
+    ):
         return ChatMemberUpdated(
             chat=make_chat(),
-            from_user=make_user(ADMIN_ID),
+            from_user=User(id=changed_by, is_bot=is_bot, first_name="Mod"),
             date=dt.datetime.now(tz=dt.UTC),
-            old_chat_member=ChatMemberMember(user=new_member.user),
+            old_chat_member=old_member
+            or ChatMemberMember(user=new_member.user),
             new_chat_member=new_member,
         )
 
@@ -816,6 +822,77 @@ class TestSanctionGate:
             message=make_message("hello again", user=spammer, message_id=2)
         )
         assert session.calls(DeleteMessages) == []
+
+    @pytest.mark.parametrize(
+        "changed_by,is_bot,could_send,new_state,resolution",
+        [
+            (ADMIN_ID, False, False, "can_send", "unban"),
+            (ADMIN_ID, False, False, "muted", None),
+            (ADMIN_ID, False, False, "left", None),
+            (ADMIN_ID, False, True, "can_send", None),
+            (ANONYMOUS_ADMIN_ID, True, False, "can_send", "unban"),
+            (CAPTCHA_BOT_ID, True, False, "can_send", None),
+            (MEMBER_ID, False, False, "can_send", None),
+        ],
+        ids=[
+            "admin_lifts",
+            "still_muted",
+            "left",
+            "was_not_muted",
+            "anonymous_admin",
+            "admin_bot",
+            "not_an_admin",
+        ],
+    )
+    async def test_only_an_admin_lifting_in_telegram_resolves_actions(
+        self,
+        feed,
+        db,
+        session,
+        changed_by,
+        is_bot,
+        could_send,
+        new_state,
+        resolution,
+    ):
+        session.set_admins(CHAT_ID, ADMIN_ID, CAPTCHA_BOT_ID)
+        spammer = make_user(SPAMMER_ID)
+        new_member = (
+            ChatMemberLeft(user=spammer)
+            if new_state == "left"
+            else self.restricted(spammer, new_state == "can_send")
+        )
+        action = await log_action(db, action=TIER_RESTRICT, until_ts=NOW + 3600)
+        await db.add_action_dm(action.id, ADMIN_ID, 8000)
+        await feed(
+            chat_member=self.member_change(
+                new_member,
+                old_member=self.restricted(spammer, could_send),
+                changed_by=changed_by,
+                is_bot=is_bot,
+            )
+        )
+        stored = await db.get_action(action.id)
+        assert stored.resolution == resolution
+        edited = [call.message_id for call in session.calls(EditMessageText)]
+        assert edited == ([8000] if resolution else [])
+
+    async def test_lift_is_not_recorded_when_admins_cannot_be_checked(
+        self, feed, db, session
+    ):
+        session.on(
+            GetChatAdministrators,
+            lambda m: TelegramNetworkError(m, "unavailable"),
+        )
+        spammer = make_user(SPAMMER_ID)
+        action = await log_action(db, action=TIER_RESTRICT, until_ts=NOW + 3600)
+        await feed(
+            chat_member=self.member_change(
+                ChatMemberMember(user=spammer),
+                old_member=self.restricted(spammer, False),
+            )
+        )
+        assert (await db.get_action(action.id)).resolution is None
 
     async def test_restriction_with_send_rights_clears_gate(
         self, feed, services, session
@@ -942,7 +1019,7 @@ class TestEscalation:
         assert action.until_ts is not None
         assert any("escalation: offence 2" in r for r in action.reasons)
 
-    async def test_third_offence_bans_after_restriction_ends(
+    async def test_third_offence_in_the_window_bans(
         self, active, session, sink
     ):
         moment = [float(NOW)]
@@ -962,6 +1039,83 @@ class TestEscalation:
         await self.post(active, message_id=2)
         await self.post(active, message_id=3)
         assert len(sink.actions) == 2
+
+    @pytest.mark.parametrize(
+        "ended_ago,fields,settings,expected",
+        [
+            (6 * 86400, {}, {}, "delete_and_ban"),
+            (8 * 86400, {}, {}, "delete"),
+            (-3600, {}, {}, "delete"),
+            (3600, {"action": "raid_restrict"}, {}, "delete"),
+            (3600, {"user_id": 1}, {}, "delete"),
+            (3600, {"chat_id": -5}, {}, "delete"),
+            (0, {}, {"ban_after_restriction": "0s"}, "delete"),
+            (3600, {}, {"enabled": False}, "delete"),
+        ],
+        ids=[
+            "within_memory",
+            "forgotten",
+            "still_running",
+            "raid",
+            "other_user",
+            "other_chat",
+            "turned_off",
+            "escalation_off",
+        ],
+    )
+    async def test_only_a_recent_restriction_leads_to_a_ban(
+        self, active, db, rules, sink, ended_ago, fields, settings, expected
+    ):
+        active.clock = lambda: float(NOW)
+        for key, value in settings.items():
+            await db.set_setting(CHAT_ID, f"escalation.{key}", value)
+        rules.invalidate(CHAT_ID)
+        until_ts = active.now() - ended_ago
+        await log_action(
+            db,
+            **{
+                "action": TIER_RESTRICT,
+                "until_ts": until_ts,
+                "now": until_ts - 86400,
+                **fields,
+            },
+        )
+        await self.post(active)
+        assert sink.actions[0].action == expected
+        escalated = any(
+            "after a restriction" in r for r in sink.actions[0].reasons
+        )
+        assert escalated == (expected == "delete_and_ban")
+
+    async def test_failed_restriction_does_not_lead_to_a_ban(
+        self, active, session, sink
+    ):
+        session.on(
+            RestrictChatMember,
+            lambda m: TelegramBadRequest(m, "not enough rights"),
+        )
+        moment = [float(NOW)]
+        active.clock = lambda: moment[0]
+        await self.post(active, message_id=1)
+        await self.post(active, message_id=2)
+        assert "restrict failed" in sink.actions[1].errors[0]
+        moment[0] += 25 * 3600
+        await self.post(active, message_id=3)
+        assert sink.actions[2].action == "delete"
+
+    @pytest.mark.parametrize(
+        "verb,expected", [("unban", "delete"), ("confirm", "delete_and_ban")]
+    )
+    async def test_only_a_restriction_that_stands_leads_to_a_ban(
+        self, active, db, sink, verb, expected
+    ):
+        until_ts = active.now() - 3600
+        record = await log_action(
+            db, action=TIER_RESTRICT, until_ts=until_ts, now=until_ts - 86400
+        )
+        await db.claim_resolution(record.id, 1, "A", verb, NOW)
+        await self.post(active)
+        assert sink.actions[0].action == expected
 
     async def test_old_offences_fall_out_of_the_window(self, active, sink):
         moment = [float(NOW)]
@@ -1217,6 +1371,249 @@ def bot_added(adder_id):
     )
 
 
+def guest_bot(user_id=8801, username="Promo_Helper"):
+    return User(id=user_id, is_bot=True, first_name="Promo", username=username)
+
+
+class TestGuestBotSummoner:
+    async def establish(self, db, user_id=MEMBER_ID):
+        for _ in range(10):
+            await db.bump_message_count(CHAT_ID, user_id, NOW)
+
+    async def summon(self, engine, message_id, *usernames, user_id=MEMBER_ID):
+        names = usernames or ("PROMO_helper",)
+        await engine.handle_message(
+            make_message(
+                " ".join(f"@{name}" for name in names),
+                user=make_user(user_id),
+                message_id=message_id,
+            )
+        )
+
+    async def reply(
+        self,
+        engine,
+        message_id,
+        bot=None,
+        user_id=MEMBER_ID,
+        is_edit=False,
+        **kwargs,
+    ):
+        await engine.handle_message(
+            make_message(
+                "ad",
+                user=bot or guest_bot(),
+                message_id=message_id,
+                guest_bot_caller_user=make_user(user_id),
+                **kwargs,
+            ),
+            is_edit=is_edit,
+        )
+
+    def reply_before_scoring(self, engine):
+        build_context = engine._build_context
+
+        async def reply_first(*args):
+            await self.reply(engine, 2, bot=guest_bot(8803, "dhm_one"))
+            return await build_context(*args)
+
+        engine._build_context = reply_first
+
+    def tiers(self, sink, user_id=MEMBER_ID):
+        return [a.action for a in sink.actions if a.user_id == user_id]
+
+    def deleted(self, session):
+        return {
+            message_id
+            for call in session.calls(DeleteMessages)
+            for message_id in call.message_ids
+        }
+
+    async def test_barely_active_member_is_banned(
+        self, engine, db, session, sink
+    ):
+        for _ in range(2):
+            await db.bump_message_count(CHAT_ID, MEMBER_ID, NOW)
+        await self.summon(engine, 1)
+        await self.reply(engine, 2)
+        assert self.tiers(sink) == [TIER_BAN]
+        assert self.deleted(session) == {1, 2}
+
+    async def test_recent_joiner_is_banned(self, engine, db, sink):
+        await self.establish(db)
+        await engine.handle_join(join_event(MEMBER_ID))
+        await self.summon(engine, 1)
+        await self.reply(engine, 2)
+        assert self.tiers(sink) == [TIER_BAN]
+
+    async def test_established_member_escalates_across_summons(
+        self, engine, db, session, sink
+    ):
+        await self.establish(db)
+        await self.summon(engine, 1)
+        await self.reply(engine, 2)
+        assert self.tiers(sink) == [TIER_DELETE]
+        assert self.deleted(session) == {1, 2}
+        await self.summon(engine, 3)
+        await self.reply(engine, 4)
+        assert self.tiers(sink) == [TIER_DELETE, TIER_RESTRICT]
+        assert self.deleted(session) == {1, 2, 3, 4}
+        await self.reply(engine, 5)
+        assert self.tiers(sink) == [TIER_DELETE, TIER_RESTRICT]
+
+    async def test_repeated_summons_are_deleted_as_one_offence(
+        self, engine, db, session, sink
+    ):
+        await self.establish(db)
+        await self.summon(engine, 1)
+        await self.summon(engine, 2)
+        await self.reply(engine, 3)
+        assert self.deleted(session) == {1, 2, 3}
+        assert self.tiers(sink) == [TIER_DELETE]
+        assert sink.actions[-1].message_text == "@PROMO_helper\n@PROMO_helper"
+
+    async def test_summons_expire_even_if_the_bot_is_mentioned_again(
+        self, engine, db, session
+    ):
+        await self.establish(db)
+        moment = [float(NOW)]
+        engine.clock = lambda: moment[0]
+        for message_id in (1, 2, 3):
+            await self.summon(engine, message_id)
+            moment[0] += 300
+        await self.reply(engine, 4)
+        assert self.deleted(session) == {3, 4}
+
+    async def test_unseen_summon_is_one_offence_for_all_its_bots(
+        self, engine, db, sink
+    ):
+        await self.establish(db)
+        moment = [float(NOW)]
+        engine.clock = lambda: moment[0]
+        for key in (1, 2, 3):
+            await self.reply(engine, key, bot=guest_bot(8800 + key, f"b{key}"))
+        assert self.tiers(sink) == [TIER_DELETE]
+        moment[0] += 3600
+        await self.reply(engine, 4, bot=guest_bot(8804, "b4"))
+        assert self.tiers(sink) == [TIER_DELETE, TIER_DELETE]
+
+    @pytest.mark.parametrize(
+        "usernames,expected",
+        [
+            (("dhm_one", "dhm_two"), [TIER_DELETE]),
+            (("dhm_one", "dhm_two", "dhm_three"), [TIER_DELETE, TIER_BAN]),
+        ],
+        ids=["same_penalty", "higher_penalty"],
+    )
+    async def test_scoring_a_counted_summon_only_raises_the_penalty(
+        self, engine, db, sink, usernames, expected
+    ):
+        await self.establish(db)
+        self.reply_before_scoring(engine)
+        await self.summon(engine, 1, *usernames)
+        assert self.tiers(sink) == expected
+
+    async def test_only_the_summon_is_deleted(self, engine, db, session):
+        await self.establish(db)
+        await self.summon(engine, 1, "a_friend")
+        await self.summon(engine, 2)
+        await self.reply(engine, 3)
+        assert self.deleted(session) == {2, 3}
+
+    async def test_replied_to_message_is_deleted(
+        self, engine, db, session, sink
+    ):
+        await self.establish(db)
+        origin = make_message("again", user=make_user(), message_id=7)
+        await self.reply(engine, 8, reply_to_message=origin)
+        assert self.deleted(session) == {7, 8}
+        assert sink.actions[-1].message_text == "again"
+        assert sink.actions[-1].reasons == ["summoned a guest bot: Promo"]
+
+    async def test_reply_to_someone_else_keeps_their_message(
+        self, engine, db, session
+    ):
+        await self.establish(db)
+        origin = make_message("hi", user=make_user(777), message_id=7)
+        await self.reply(engine, 8, reply_to_message=origin)
+        assert self.deleted(session) == {8}
+
+    async def test_one_message_with_several_bots_is_one_offence(
+        self, engine, db, sink
+    ):
+        await self.establish(db)
+        await self.summon(engine, 1, "promo_helper", "promo_second")
+        await self.reply(engine, 2)
+        await self.reply(engine, 3, bot=guest_bot(8802, "promo_second"))
+        assert self.tiers(sink) == [TIER_DELETE]
+
+    async def test_summon_already_flagged_is_not_counted_twice(
+        self, engine, db, sink
+    ):
+        await self.establish(db)
+        await self.summon(engine, 1, "dhm_one", "dhm_two")
+        assert self.tiers(sink) == [TIER_DELETE]
+        await self.reply(engine, 2, bot=guest_bot(8803, "dhm_one"))
+        assert self.tiers(sink) == [TIER_DELETE]
+
+    async def test_new_member_is_banned_for_a_flagged_summon(
+        self, engine, sink
+    ):
+        await self.summon(engine, 1, "dhm_one", "dhm_two")
+        assert self.tiers(sink) == [TIER_RESTRICT]
+        await self.reply(engine, 2, bot=guest_bot(8803, "dhm_one"))
+        assert self.tiers(sink) == [TIER_RESTRICT, TIER_BAN]
+
+    async def test_scoring_a_counted_summon_does_not_escalate(
+        self, engine, db, rules, sink
+    ):
+        await self.establish(db)
+        await db.set_setting(CHAT_ID, "tiers.delete_and_restrict", 60)
+        rules.invalidate(CHAT_ID)
+        await log_action(
+            db, user_id=MEMBER_ID, action=TIER_DELETE, now=engine.now()
+        )
+        self.reply_before_scoring(engine)
+        await self.summon(engine, 1, "dhm_one", "dhm_two")
+        assert self.tiers(sink) == [TIER_RESTRICT]
+
+    async def test_flagged_edit_of_a_counted_message_is_an_offence(
+        self, engine, db, rules, sink
+    ):
+        await self.establish(db)
+        await db.set_setting(CHAT_ID, "detectors.edited_spam.enabled", False)
+        rules.invalidate(CHAT_ID)
+        await self.summon(engine, 1, "dhm_one", "dhm_two")
+        await engine.handle_message(
+            make_message("@dhm_one @dhm_two", user=make_user(), message_id=1),
+            is_edit=True,
+        )
+        assert self.tiers(sink) == [TIER_DELETE, TIER_RESTRICT]
+
+    async def test_edited_reply_is_not_another_offence(self, engine, db, sink):
+        await self.establish(db)
+        moment = [float(NOW)]
+        engine.clock = lambda: moment[0]
+        await self.reply(engine, 2)
+        moment[0] += 3600
+        await self.reply(engine, 2, is_edit=True)
+        assert self.tiers(sink) == [TIER_DELETE]
+
+    @pytest.mark.parametrize(
+        "action,expected", [("ban", [TIER_BAN]), ("none", [])]
+    )
+    async def test_summoner_action_can_be_always_ban_or_none(
+        self, engine, db, rules, sink, action, expected
+    ):
+        await db.set_setting(CHAT_ID, "guest_bot_summoner_action", action)
+        rules.invalidate(CHAT_ID)
+        await self.establish(db)
+        await self.summon(engine, 1)
+        await self.reply(engine, 2)
+        assert self.tiers(sink) == expected
+        assert self.tiers(sink, 8801) == [TIER_BAN]
+
+
 class TestOtherBots:
     async def test_spam_from_a_bot_is_actioned(self, engine, session):
         await engine.handle_message(make_message(DHM_SPAM_TEXT, user=SPAM_BOT))
@@ -1251,10 +1648,11 @@ class TestOtherBots:
                 )
             )
         assert session.calls(DeleteMessages)[1].message_ids == [79]
-        assert len(session.calls(BanChatMember)) == 1
+        banned = [call.user_id for call in session.calls(BanChatMember)]
+        assert banned == [SPAM_BOT.id, SPAMMER_ID]
 
     async def test_guest_bot_removal_can_be_turned_off(
-        self, engine, session, db, rules
+        self, engine, session, db, rules, sink
     ):
         await db.set_setting(
             CHAT_ID, "remove_guest_bots_summoned_by_members", False
@@ -1265,6 +1663,7 @@ class TestOtherBots:
             make_message("hello", user=SPAM_BOT, guest_bot_caller_user=member)
         )
         assert session.calls(DeleteMessages) == []
+        assert sink.actions == []
         await engine.handle_message(
             make_message(
                 DHM_SPAM_TEXT, user=SPAM_BOT, guest_bot_caller_user=member

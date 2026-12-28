@@ -38,7 +38,17 @@ def _sanction_lifted(member: Any) -> bool:
     return True
 
 
-def _sync_member(event: ChatMemberUpdated, services: Services) -> None:
+def _mute_lifted(event: ChatMemberUpdated) -> bool:
+    new_member = event.new_chat_member
+    return (
+        isinstance(event.old_chat_member, ChatMemberRestricted)
+        and not _sanction_lifted(event.old_chat_member)
+        and new_member.status in ("member", "restricted")
+        and _sanction_lifted(new_member)
+    )
+
+
+async def _sync_member(event: ChatMemberUpdated, services: Services) -> None:
     statuses = {event.old_chat_member.status, event.new_chat_member.status}
     if statuses & ADMIN_STATUSES:
         services.admins.invalidate(event.chat.id)
@@ -46,11 +56,15 @@ def _sync_member(event: ChatMemberUpdated, services: Services) -> None:
         services.engine.clear_sanction(
             event.chat.id, event.new_chat_member.user.id
         )
+    if _mute_lifted(event):
+        await services.moderation.record_lift(
+            event.chat.id, event.new_chat_member.user.id, event.from_user
+        )
 
 
 @router.chat_member(ChatMemberUpdatedFilter(JOIN_TRANSITION))
 async def on_join(event: ChatMemberUpdated, services: Services) -> None:
-    _sync_member(event, services)
+    await _sync_member(event, services)
     await services.engine.handle_join(event)
 
 
@@ -58,7 +72,7 @@ async def on_join(event: ChatMemberUpdated, services: Services) -> None:
 async def on_member_change(
     event: ChatMemberUpdated, services: Services
 ) -> None:
-    _sync_member(event, services)
+    await _sync_member(event, services)
 
 
 @router.my_chat_member()
