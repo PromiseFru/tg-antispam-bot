@@ -318,6 +318,7 @@ class EscalationRules(_Model):
     window: PositiveDuration = 600
     restrict_after: int = Field(default=2, ge=2)
     ban_after: int = Field(default=3, ge=2)
+    ban_after_restriction: NonNegativeDuration = 7 * 86400
 
     @model_validator(mode="after")
     def _ascending(self) -> EscalationRules:
@@ -334,6 +335,12 @@ class NotificationRules(_Model):
     log_limit: int = Field(default=5, ge=1, le=LOG_MAX)
 
 
+SummonerAction = Literal["auto", "ban", "none"]
+SUMMONER_AUTO: SummonerAction = "auto"
+SUMMONER_BAN: SummonerAction = "ban"
+SUMMONER_NONE: SummonerAction = "none"
+
+
 class ChatRules(_Model):
     enabled: bool = True
     tiers: Tiers = Tiers()
@@ -341,6 +348,7 @@ class ChatRules(_Model):
     ban_revoke_messages: bool = False
     remove_bots_added_by_members: bool = True
     remove_guest_bots_summoned_by_members: bool = True
+    guest_bot_summoner_action: SummonerAction = SUMMONER_AUTO
     raid_mode: RaidRules = RaidRules()
     escalation: EscalationRules = EscalationRules()
     notifications: NotificationRules = NotificationRules()

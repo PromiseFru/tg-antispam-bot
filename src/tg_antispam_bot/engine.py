@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 from weakref import WeakValueDictionary
@@ -14,7 +14,15 @@ from cachetools import TTLCache
 
 from .actions import ActionExecutor, ApplyResult
 from .admin import AdminCache, AdminLookupError
-from .config import TIER_BAN, TIER_DELETE, TIER_RESTRICT, ChatRules, Tiers
+from .config import (
+    SUMMONER_BAN,
+    SUMMONER_NONE,
+    TIER_BAN,
+    TIER_DELETE,
+    TIER_RESTRICT,
+    ChatRules,
+    Tiers,
+)
 from .db import ACTION_BAN, ACTION_RAID_RESTRICT, ActionRecord, Database
 from .detectors.base import (
     KIND_SIGNAL,
@@ -30,6 +38,8 @@ logger = logging.getLogger(__name__)
 TIER_RANK = {TIER_DELETE: 1, TIER_RESTRICT: 2, TIER_BAN: 3}
 SANCTION_GATE_SECONDS = 300
 SANCTION_CACHE_SIZE = 10000
+SUMMON_MEMORY_SECONDS = 600
+SUMMON_CACHE_SIZE = 10000
 
 SERVICE_CONTENT = frozenset(
     {
@@ -126,6 +136,12 @@ class Actor:
     name: str
 
 
+@dataclass(frozen=True)
+class Summon:
+    seen_at: int
+    text: str
+
+
 async def evaluate(
     ctx: MessageContext, detectors: Sequence[Detector[Any]], tiers: Tiers
 ) -> Evaluation:
@@ -198,6 +214,14 @@ def resolve_guest_caller(message: Message) -> Actor | None:
     )
 
 
+def _is_newcomer(
+    rules: ChatRules, joined_at: int | None, count: int, at: int
+) -> bool:
+    window = rules.detectors.new_member.window
+    recent = joined_at is not None and at - joined_at <= window
+    return recent or count <= rules.detectors.early_messages.first_n
+
+
 def is_scannable(message: Message) -> bool:
     if message.ephemeral_message_id is not None or message.message_id == 0:
         return False
@@ -233,12 +257,22 @@ class Engine:
         self._locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
             WeakValueDictionary()
         )
-        self._sanctioned: TTLCache = TTLCache(
-            maxsize=SANCTION_CACHE_SIZE,
-            ttl=SANCTION_GATE_SECONDS,
-            timer=lambda: self.clock(),
+        self._sanctioned: TTLCache = self._ttl_cache(
+            SANCTION_CACHE_SIZE, SANCTION_GATE_SECONDS
+        )
+        self._summons: TTLCache[tuple[int, int, str], dict[int, Summon]] = (
+            self._ttl_cache(SUMMON_CACHE_SIZE, SUMMON_MEMORY_SECONDS)
+        )
+        self._unseen_summons: TTLCache[tuple[int, int], bool] = self._ttl_cache(
+            SUMMON_CACHE_SIZE, SUMMON_MEMORY_SECONDS
+        )
+        self._actioned: TTLCache[tuple[int, int], bool] = self._ttl_cache(
+            SUMMON_CACHE_SIZE, SUMMON_MEMORY_SECONDS
         )
         self._chat_titles: dict[int, str] = {}
+
+    def _ttl_cache(self, maxsize: int, ttl: int) -> TTLCache[Any, Any]:
+        return TTLCache(maxsize=maxsize, ttl=ttl, timer=lambda: self.clock())
 
     def now(self) -> int:
         return int(self.clock())
@@ -320,14 +354,20 @@ class Engine:
             )
             return None
 
+        now = self.now()
+        if caller is not None:
+            await self._remove_guest_bot(message, actor, caller, rules, now)
+            if not is_edit:
+                await self._penalise_summoner(
+                    message, actor, caller, rules, now
+                )
+            return None
+
+        self._remember_mentions(message, actor, now)
         if self._active_sanction(chat_id, actor.id) >= TIER_RANK[TIER_RESTRICT]:
             await self.executor.delete_messages(chat_id, [message.message_id])
             return None
 
-        now = self.now()
-        if caller is not None:
-            await self._remove_guest_bot(message, actor, caller, rules, now)
-            return None
         ctx = await self._build_context(message, actor, rules, is_edit, now)
         evaluation = await evaluate(ctx, ruleset.detectors, rules.tiers)
         tier = evaluation.tier
@@ -344,9 +384,23 @@ class Engine:
                 "detectors": [hit.detector for hit in evaluation.hits],
             },
         )
-        await self._act(
-            message, actor, rules, evaluation, tier, ctx.scan_text, now
-        )
+        async with self._lock(chat_id, actor.id):
+            penalise = self._act
+            if not is_edit and (chat_id, message.message_id) in self._actioned:
+                if tier == TIER_DELETE:
+                    return evaluation
+                penalise = self._sanction
+            await penalise(
+                chat_id,
+                [message.message_id],
+                actor,
+                rules,
+                tier,
+                evaluation.score,
+                evaluation.reasons,
+                ctx.scan_text,
+                now,
+            )
         return evaluation
 
     async def _build_context(
@@ -366,9 +420,7 @@ class Engine:
             count = await self.db.bump_message_count(chat_id, actor.id, now)
 
         window = rules.detectors.new_member.window
-        first_n = rules.detectors.early_messages.first_n
-        is_recent_join = joined_at is not None and sent_at - joined_at <= window
-        if is_recent_join or count <= first_n:
+        if _is_newcomer(rules, joined_at, count, sent_at):
             await self.db.buffer_message(
                 chat_id, actor.id, message.message_id, now
             )
@@ -410,53 +462,33 @@ class Engine:
         since = now - rules.escalation.window
         return await self.db.count_offences_since(chat_id, user_id, since) + 1
 
+    async def _escalate(
+        self,
+        chat_id: int,
+        user_id: int,
+        tier: str,
+        rules: ChatRules,
+        now: int,
+    ) -> tuple[str, str]:
+        escalation = rules.escalation
+        offence = await self._offence_number(chat_id, user_id, rules, now)
+        escalated = _escalated_tier(tier, offence, rules)
+        memory = escalation.ban_after_restriction
+        if (
+            escalated != TIER_BAN
+            and escalation.enabled
+            and memory
+            and await self.db.had_restriction_ending(
+                chat_id, user_id, now - memory, now
+            )
+        ):
+            return TIER_BAN, "offended again after a restriction"
+        return escalated, f"offence {offence} in {escalation.window}s"
+
     async def _act(
         self,
-        message: Message,
-        actor: Actor,
-        rules: ChatRules,
-        evaluation: Evaluation,
-        tier: str,
-        text: str,
-        now: int,
-    ) -> None:
-        chat_id = message.chat.id
-        async with self._lock(chat_id, actor.id):
-            reasons = evaluation.reasons
-            offence = await self._offence_number(chat_id, actor.id, rules, now)
-            escalated = _escalated_tier(tier, offence, rules)
-            if escalated != tier:
-                tier = escalated
-                reasons = [
-                    *reasons,
-                    f"escalation: offence {offence} "
-                    f"in {rules.escalation.window}s",
-                ]
-                logger.info(
-                    "action escalated",
-                    extra={
-                        "chat_id": chat_id,
-                        "user_id": actor.id,
-                        "offence": offence,
-                        "tier": tier,
-                    },
-                )
-            record = await self._sanction(
-                message,
-                actor,
-                rules,
-                tier,
-                evaluation.score,
-                reasons,
-                text,
-                now,
-            )
-        if record is not None:
-            self.sink.submit(record)
-
-    async def _sanction(
-        self,
-        message: Message,
+        chat_id: int,
+        message_ids: Collection[int],
         actor: Actor,
         rules: ChatRules,
         tier: str,
@@ -465,17 +497,49 @@ class Engine:
         text: str,
         now: int,
     ) -> ActionRecord | None:
-        chat_id = message.chat.id
+        for message_id in message_ids:
+            self._actioned[(chat_id, message_id)] = True
+        escalated, cause = await self._escalate(
+            chat_id, actor.id, tier, rules, now
+        )
+        if escalated != tier:
+            tier = escalated
+            reasons = [*reasons, f"escalation: {cause}"]
+            logger.info(
+                "action escalated",
+                extra={
+                    "chat_id": chat_id,
+                    "user_id": actor.id,
+                    "cause": cause,
+                    "tier": tier,
+                },
+            )
+        return await self._sanction(
+            chat_id, message_ids, actor, rules, tier, score, reasons, text, now
+        )
+
+    async def _sanction(
+        self,
+        chat_id: int,
+        message_ids: Collection[int],
+        actor: Actor,
+        rules: ChatRules,
+        tier: str,
+        score: int,
+        reasons: list[str],
+        text: str,
+        now: int,
+    ) -> ActionRecord | None:
         prior = self._active_sanction(chat_id, actor.id)
         if prior and prior >= TIER_RANK[tier]:
-            await self.executor.delete_messages(chat_id, [message.message_id])
+            await self.executor.delete_messages(chat_id, message_ids)
             return None
         stored_chars = self.rules.global_rules.message_preview_chars
         result = await self.executor.apply(
             chat_id=chat_id,
             user_id=actor.id,
             tier=tier,
-            message_id=message.message_id,
+            message_ids=message_ids,
             restrict_seconds=rules.restrict_duration,
             revoke_messages=rules.ban_revoke_messages,
             now=now,
@@ -485,7 +549,7 @@ class Engine:
                 TIER_RANK[tier],
                 result.until_ts,
             )
-        return await self.db.insert_action(
+        record = await self.db.insert_action(
             chat_id=chat_id,
             user_id=actor.id,
             user_name=actor.name,
@@ -498,6 +562,8 @@ class Engine:
             errors=result.errors,
             now=now,
         )
+        self.sink.submit(record)
+        return record
 
     async def handle_join(self, event: ChatMemberUpdated) -> None:
         chat = event.chat
@@ -549,6 +615,105 @@ class Engine:
         reason = f"bot added by a non-admin: {adder.full_name}"
         await self._record(chat_id, bot, reason, result, now, ACTION_BAN)
 
+    def _recent_summons(
+        self, key: tuple[int, int, str], now: int
+    ) -> dict[int, Summon]:
+        return {
+            message_id: summon
+            for message_id, summon in self._summons.get(key, {}).items()
+            if now - summon.seen_at < SUMMON_MEMORY_SECONDS
+        }
+
+    def _remember_mentions(
+        self, message: Message, actor: Actor, now: int
+    ) -> None:
+        ctx = MessageContext(message, actor.id, actor.name, now)
+        stored_chars = self.rules.global_rules.message_preview_chars
+        for mention in ctx.mentions:
+            if mention.username is None:
+                continue
+            key = (message.chat.id, actor.id, mention.username.casefold())
+            self._summons[key] = {
+                **self._recent_summons(key, now),
+                message.message_id: Summon(now, ctx.scan_text[:stored_chars]),
+            }
+
+    def _find_summons(
+        self, message: Message, caller: Actor, now: int
+    ) -> dict[int, str]:
+        origin = message.reply_to_message
+        if origin is not None and resolve_actor(origin) == caller:
+            ctx = MessageContext(origin, caller.id, caller.name, now)
+            return {origin.message_id: ctx.scan_text}
+        bot = message.from_user
+        if bot is None or bot.username is None:
+            return {}
+        key = (message.chat.id, caller.id, bot.username.casefold())
+        return {
+            message_id: summon.text
+            for message_id, summon in self._recent_summons(key, now).items()
+        }
+
+    async def _summoner_tier(
+        self, chat_id: int, caller: Actor, rules: ChatRules, now: int
+    ) -> str:
+        if rules.guest_bot_summoner_action == SUMMONER_BAN:
+            return TIER_BAN
+        joined_at = await self.db.last_join(chat_id, caller.id)
+        count = await self.db.message_count(chat_id, caller.id)
+        if _is_newcomer(rules, joined_at, count, now):
+            return TIER_BAN
+        return TIER_DELETE
+
+    async def _penalise_summoner(
+        self,
+        message: Message,
+        bot: Actor,
+        caller: Actor,
+        rules: ChatRules,
+        now: int,
+    ) -> None:
+        if rules.guest_bot_summoner_action == SUMMONER_NONE:
+            return
+        chat_id = message.chat.id
+        async with self._lock(chat_id, caller.id):
+            summons = self._find_summons(message, caller, now)
+            pending = [
+                message_id
+                for message_id in summons
+                if (chat_id, message_id) not in self._actioned
+            ]
+            tier = await self._summoner_tier(chat_id, caller, rules, now)
+            unseen_key = (chat_id, caller.id)
+            counted = (
+                not pending if summons else unseen_key in self._unseen_summons
+            )
+            if counted and tier != TIER_BAN:
+                return
+            if not summons:
+                self._unseen_summons[unseen_key] = True
+            record = await self._act(
+                chat_id,
+                pending,
+                caller,
+                rules,
+                tier,
+                0,
+                [f"summoned a guest bot: {bot.name}"],
+                "\n".join(summons[key] for key in pending or summons),
+                now,
+            )
+        if record is not None:
+            logger.info(
+                "penalised guest bot summoner",
+                extra={
+                    "chat_id": chat_id,
+                    "user_id": caller.id,
+                    "bot_id": bot.id,
+                    "tier": record.action,
+                },
+            )
+
     async def _remove_guest_bot(
         self,
         message: Message,
@@ -561,15 +726,21 @@ class Engine:
         reason = f"guest bot summoned by a non-admin: {caller.name}"
         text = MessageContext(message, bot.id, bot.name, now).scan_text
         async with self._lock(chat_id, bot.id):
-            record = await self._sanction(
-                message, bot, rules, TIER_BAN, 0, [reason], text, now
+            await self._sanction(
+                chat_id,
+                [message.message_id],
+                bot,
+                rules,
+                TIER_BAN,
+                0,
+                [reason],
+                text,
+                now,
             )
         logger.info(
             "removed guest bot summoned by a non-admin",
             extra={"chat_id": chat_id, "bot_id": bot.id, "caller": caller.id},
         )
-        if record is not None:
-            self.sink.submit(record)
 
     async def _record(
         self,

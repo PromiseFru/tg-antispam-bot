@@ -227,12 +227,12 @@ class TestDeletedCount:
         await db.buffer_message(CHAT_ID, SPAMMER_ID, 1, NOW)
         await db.buffer_message(CHAT_ID, SPAMMER_ID, 2, NOW)
         first = await executor.apply(
-            CHAT_ID, SPAMMER_ID, "delete", 2, 60, False, NOW
+            CHAT_ID, SPAMMER_ID, "delete", [2], 60, False, NOW
         )
         assert first.deleted_count == 1
         assert await db.buffered_messages(CHAT_ID, SPAMMER_ID) == [1]
         second = await executor.apply(
-            CHAT_ID, SPAMMER_ID, "delete_and_ban", 3, 60, False, NOW
+            CHAT_ID, SPAMMER_ID, "delete_and_ban", [3], 60, False, NOW
         )
         assert second.deleted_count == 2
 
@@ -245,7 +245,7 @@ class TestDeletedCount:
         executor = ActionExecutor(bot, db)
         await db.buffer_message(CHAT_ID, SPAMMER_ID, 2, NOW)
         result = await executor.apply(
-            CHAT_ID, SPAMMER_ID, "delete", 2, 60, False, NOW
+            CHAT_ID, SPAMMER_ID, "delete", [2], 60, False, NOW
         )
         assert result.errors
         assert await db.buffered_messages(CHAT_ID, SPAMMER_ID) == [2]

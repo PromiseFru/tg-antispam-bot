@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from typing import TypeVar
 
@@ -115,7 +115,7 @@ class ActionExecutor:
         chat_id: int,
         user_id: int,
         tier: str,
-        message_id: int,
+        message_ids: Collection[int],
         restrict_seconds: int,
         revoke_messages: bool,
         now: int,
@@ -125,18 +125,19 @@ class ActionExecutor:
             await self.db.buffered_messages(chat_id, user_id) if bulk else []
         )
         deleted, errors = await self.delete_messages(
-            chat_id, [*buffered, message_id]
+            chat_id, [*buffered, *message_ids]
         )
         result = ApplyResult(deleted_count=deleted, errors=errors)
         if not errors:
             if bulk:
                 await self.db.clear_buffer(chat_id, user_id)
             else:
-                await self.db.unbuffer_message(chat_id, user_id, message_id)
+                await self.db.unbuffer_messages(chat_id, user_id, message_ids)
         if tier == TIER_RESTRICT:
             if user_id > 0:
-                result.until_ts = now + restrict_seconds
-                await self._restrict(chat_id, user_id, result.until_ts, result)
+                await self._restrict(
+                    chat_id, user_id, now + restrict_seconds, result
+                )
             else:
                 await self._ban(chat_id, user_id, False, result)
         elif tier == TIER_BAN:
@@ -151,7 +152,7 @@ class ActionExecutor:
     async def restrict_joiner(
         self, chat_id: int, user_id: int, until_ts: int
     ) -> ApplyResult:
-        result = ApplyResult(until_ts=until_ts)
+        result = ApplyResult()
         await self._restrict(chat_id, user_id, until_ts, result)
         return result
 
@@ -168,6 +169,7 @@ class ActionExecutor:
                     until_date=until_ts,
                 )
             )
+            result.until_ts = until_ts
         except TelegramAPIError as exc:
             logger.warning(
                 "restrict failed",

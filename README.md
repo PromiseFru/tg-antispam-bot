@@ -126,13 +126,21 @@ Subscribed admins get a card for every action, showing the reasons and the messa
 
 ### Repeat offenders [Experimental]
 
-Repeat offences within `escalation.window` restrict the user at `restrict_after` and ban them at `ban_after`, whatever the score. Unban, Trust and False positive reset the count; Confirm doesn't.
+Repeat offences within `escalation.window` restrict the user at `restrict_after` and ban them at `ban_after`, whatever the score. A new offence within `escalation.ban_after_restriction` (7 days by default) after a restriction ends is a ban. Raid mode restrictions don't count. Set `ban_after_restriction: 0s` to turn off the ban after a restriction. Unban, Trust and False positive clear the user's past offences and restrictions, except those an admin confirmed. An admin lifting a restriction in Telegram itself does the same, but another bot lifting it doesn't.
 
 ### Bots [Experimental]
 
 A bot added by someone who isn't an admin is banned straight away, and admins get a card to undo it. Trusted bots are kept. Set `remove_bots_added_by_members: false` to allow it.
 
 A guest bot summoned by someone who isn't an admin is banned and its reply deleted, and admins get a card to undo it. Bots summoned by admins or trusted users are kept, and their replies aren't scored. Set `remove_guest_bots_summoned_by_members: false` to score their replies like other messages instead.
+
+`guest_bot_summoner_action` decides what happens to the person who summoned it:
+
+- `auto` (default): ban them if they joined within `detectors.new_member.window` or the bot has counted at most `detectors.early_messages.first_n` messages from them, even if those detectors are off. Otherwise delete the summon and count an offence, so repeats are restricted and then banned under `escalation`.
+- `ban`: always ban them.
+- `none`: only remove the bot.
+
+This setting has no effect when `remove_guest_bots_summoned_by_members` is `false`.
 
 Messages from other bots are scored like anyone else's, unless the bot is an admin.
 
@@ -196,7 +204,7 @@ global:
 defaults:
   tiers: {delete: 50, delete_and_restrict: 70, delete_and_ban: 100}
   restrict_duration: 1d
-  escalation: {enabled: true, window: 10m, restrict_after: 2, ban_after: 3}
+  escalation: {enabled: true, window: 10m, restrict_after: 2, ban_after: 3, ban_after_restriction: 7d}
   raid_mode: {auto: true, duration: 30m, restrict_duration: 1h}
   detectors:
     mention_pattern: {weight: 60, patterns: ["bot$"]}

@@ -165,6 +165,11 @@ def test_shipped_rules_match_built_in_defaults():
     assert parsed.global_rules == GlobalRules()
     shipped = parse_chat_rules(parsed.defaults)
     assert shipped.restrict_duration == ChatRules().restrict_duration
+    assert shipped.escalation == ChatRules().escalation
+    assert (
+        shipped.guest_bot_summoner_action
+        == ChatRules().guest_bot_summoner_action
+    )
     assert shipped.raid_mode == RaidRules()
     assert shipped.notifications == NotificationRules()
     assert shipped.detectors.new_member == NewMemberRule()

@@ -14,6 +14,7 @@ from aiogram.types import (
     ChatMemberOwner,
     InlineKeyboardMarkup,
     InputRichMessage,
+    User,
 )
 from cachetools import TTLCache
 from pydantic import ValidationError
@@ -28,6 +29,7 @@ from .render import (
     VERB_CONFIRM,
     VERB_FALSE_POSITIVE,
     VERB_TRUST,
+    VERB_UNBAN,
     AdminRow,
     DetectorRow,
     log_card,
@@ -156,6 +158,7 @@ TIER_ALIASES = {
 }
 
 PATTERN_CHECK_CONCURRENCY = 2
+ANONYMOUS_ADMIN_ID = 1087968824
 STATE_SUBSCRIBED = f"{DOT_GREEN} Subscribed"
 STATE_IDLE = f"{DOT_GRAY} Not subscribed"
 STATE_BLOCKED = f"{DOT_RED} Blocked the bot"
@@ -218,7 +221,12 @@ class ModerationService:
                 STATUS_ALREADY, await self.db.get_action(action_id)
             )
         related = await self._claim_related(
-            action, resolver_id, resolver_name, verb, now
+            action.chat_id,
+            action.user_id,
+            resolver_id,
+            resolver_name,
+            verb,
+            now,
         )
         penalty = (
             None
@@ -260,20 +268,53 @@ class ModerationService:
             },
         )
         await self.notify.notify_resolved(updated, skip=skip_dm)
-        for sibling in await self.db.get_actions([a.id for a in related]):
-            await self.notify.notify_resolved(sibling, skip=skip_dm)
+        await self._notify_related(related, skip_dm)
         return ResolveOutcome(STATUS_OK, updated, lift_error)
+
+    async def record_lift(
+        self, chat_id: int, user_id: int, lifter: User
+    ) -> None:
+        if lifter.id != ANONYMOUS_ADMIN_ID:
+            try:
+                if lifter.is_bot or not await self.admins.is_admin(
+                    chat_id, lifter.id
+                ):
+                    return
+            except AdminLookupError as exc:
+                logger.warning(
+                    "kept offences after a lift, admin list unavailable",
+                    extra={"chat_id": chat_id, "error": str(exc)},
+                )
+                return
+        related = await self._claim_related(
+            chat_id,
+            user_id,
+            lifter.id,
+            lifter.full_name,
+            VERB_UNBAN,
+            self.engine.now(),
+        )
+        await self._notify_related(related)
+
+    async def _notify_related(
+        self,
+        related: list[ActionRecord],
+        skip_dm: tuple[int, int] | None = None,
+    ) -> None:
+        for action in await self.db.get_actions([a.id for a in related]):
+            await self.notify.notify_resolved(action, skip=skip_dm)
 
     async def _claim_related(
         self,
-        action: ActionRecord,
+        chat_id: int,
+        user_id: int,
         resolver_id: int,
         resolver_name: str,
         verb: str,
         now: int,
     ) -> list[ActionRecord]:
         related = []
-        for other in await self.db.open_actions(action.chat_id, action.user_id):
+        for other in await self.db.open_actions(chat_id, user_id):
             if await self.db.claim_resolution(
                 other.id, resolver_id, resolver_name, verb, now
             ):

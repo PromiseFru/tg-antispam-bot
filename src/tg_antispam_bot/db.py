@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Collection, Iterable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
@@ -56,6 +56,10 @@ CHAT_ID_MODELS = (
     DigestRecord,
 )
 
+STILL_STANDS = or_(
+    ActionRecord.resolved_at.is_(None),
+    ActionRecord.resolution == RESOLUTION_CONFIRMED,
+)
 PREF_ALL = "all"
 PREF_BANS_ONLY = "bans_only"
 PREF_DIGEST_ONLY = "digest_only"
@@ -384,13 +388,24 @@ class Database:
                 ActionRecord.chat_id == chat_id,
                 ActionRecord.user_id == user_id,
                 ActionRecord.created_at >= since,
-                or_(
-                    ActionRecord.resolved_at.is_(None),
-                    ActionRecord.resolution == RESOLUTION_CONFIRMED,
-                ),
+                STILL_STANDS,
                 ActionRecord.action != ACTION_RAID_RESTRICT,
             )
         )
+
+    async def had_restriction_ending(
+        self, chat_id: int, user_id: int, since: int, now: int
+    ) -> bool:
+        count = await self._scalar(
+            select(func.count()).where(
+                ActionRecord.chat_id == chat_id,
+                ActionRecord.user_id == user_id,
+                ActionRecord.action == ACTION_RESTRICT,
+                ActionRecord.until_ts.between(since, now),
+                STILL_STANDS,
+            )
+        )
+        return count > 0
 
     async def bump_message_count(
         self, chat_id: int, user_id: int, now: int
@@ -470,14 +485,14 @@ class Database:
             )
         )
 
-    async def unbuffer_message(
-        self, chat_id: int, user_id: int, message_id: int
+    async def unbuffer_messages(
+        self, chat_id: int, user_id: int, message_ids: Collection[int]
     ) -> None:
         await self._execute(
             delete(RecentMessage).where(
                 RecentMessage.chat_id == chat_id,
                 RecentMessage.user_id == user_id,
-                RecentMessage.message_id == message_id,
+                RecentMessage.message_id.in_(message_ids),
             )
         )
 
